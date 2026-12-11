@@ -28,6 +28,15 @@ class Page(Mapping[str, Any]):
         return f"Page(rows={len(self.value)}, count={self.count!r})"
 
 
+def as_page(payload: Any) -> Page:
+    """Wrap any collection response (dict, list, or empty body) in a ``Page``."""
+    if isinstance(payload, Page):
+        return payload
+    if not isinstance(payload, Mapping):
+        payload = {"value": [] if payload is None else payload}
+    return Page(payload)
+
+
 def _inline_count(payload: Mapping[str, Any]) -> int | None:
     for key in ("__count", "odata.count", "@odata.count"):
         if key in payload and payload[key] is not None:

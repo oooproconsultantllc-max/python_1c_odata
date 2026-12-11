@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- Filter DSL: strings that start with `guid'` / `datetime'` are validated instead of pasted verbatim, so `"guid'x') or (1 eq 1"` raises `ValueError` instead of rewriting the filter. Field names (`F(...)`, `startswith(...)`, ...) and `isof` / `cast` type names must be identifiers. NaN / infinity are rejected.
+- Register virtual tables: `Condition` is checked for closed literals, balanced parentheses and no top-level `,` / `=`; `?`, `#`, `%` are percent-encoded so they cannot end the URL path. Calculation register dimension lists must be field lists. `period` strings must be ISO dates.
+- Composite keys: malformed `guid'...'` / `'...'` values are rejected; `?`, `#`, `%` are percent-encoded.
+
+### Added
+
+- `Unauthorized` (HTTP 401).
+- `Infobase(..., retries=0, retry_backoff=0.5)`: retries GET / PUT / DELETE on connection errors, timeouts and 429 / 502 / 503 / 504. POST / PATCH are never retried.
+
+### Changed
+
+- Register virtual tables (`slice_last`, `slice_first`, `balance`, `turnovers`, `balance_and_turnovers`, calculation register functions) return `Page`, like `query()`. `page["value"]` still works.
+- `iterate()` sends `$orderby=Ref_Key` when no `orderby` is given (stable `$skip` paging). Registers, journals, enumerations and constants have no default; `orderby=""` sends none.
+- README examples use `https://`.
+
+### Fixed
+
+- `error_from_response` no longer raises `AttributeError` on plain-text, JSON-list, scalar or string `odata.error` bodies; it always returns `ODataError`.
+
 ## [0.6.0] - 2026-09-02
 
 ### Added

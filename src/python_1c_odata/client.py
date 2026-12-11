@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -36,6 +37,10 @@ _OK = {
     "DELETE": frozenset({200, 204}),
 }
 
+# Retried only for idempotent methods: a lost POST/PATCH may already have been applied by 1C.
+_RETRY_METHODS = frozenset({"GET", "PUT", "DELETE"})
+_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
 _FORMATS = frozenset({"json", "atom", "auto"})
 _ATOM_ACCEPT = "application/atom+xml,application/xml"
 _JSON_ACCEPT = "application/json"
@@ -60,9 +65,17 @@ class Infobase:
         debug: DebugHook = False,
         data_load_mode: bool = False,
         format: str = "json",
+        retries: int = 0,
+        retry_backoff: float = 0.5,
     ) -> None:
         if format not in _FORMATS:
             raise ValueError(f"format={format!r} must be 'json', 'atom', or 'auto'")
+        if type(retries) is not int or retries < 0:
+            raise ValueError(f"retries={retries!r} must be a non-negative int")
+        if retry_backoff < 0:
+            raise ValueError(f"retry_backoff={retry_backoff!r} must be >= 0")
+        self.retries = retries
+        self.retry_backoff = retry_backoff
         self.server = server
         self.infobase = infobase
         self.debug = debug
@@ -142,7 +155,9 @@ class Infobase:
     def _query_format(self) -> str:
         return "atom" if self.format == "atom" else "json"
 
-    async def get(self, entity: str, *, key: str | Mapping[str, str] | None = None, **query: Any) -> Any:
+    async def get(
+        self, entity: str, *, key: str | Mapping[str, str] | None = None, **query: Any
+    ) -> Any:
         timeout = query.pop("timeout", None)
         return await self.request("GET", self.url(entity, key=key, **query), timeout=timeout)
 
@@ -245,20 +260,53 @@ class Infobase:
                 kwargs["data"] = encode_entry(json_body).encode("utf-8")
             else:
                 kwargs["json"] = json_body
+        status, text, content_type = await self._send(method, url, kwargs)
+        if status not in allowed:
+            raise error_from_response(status, text)
+        if not text:
+            return None
+        return self._decode_payload(text, content_type, status)
+
+    async def _send(self, method: str, url: str, kwargs: dict[str, Any]) -> tuple[int, str, str]:
+        """One HTTP exchange, retried on network errors / 429 / 502-504 for GET, PUT, DELETE."""
         assert self._session is not None
         decoded = unquote(url)
-        self.last_url = decoded
-        started = time.perf_counter()
-        async with self._session.request(method, url, **kwargs) as response:
-            text = await response.text()
+        attempts = 1 + (self.retries if method in _RETRY_METHODS else 0)
+        for attempt in range(1, attempts + 1):
+            self.last_url = decoded
+            started = time.perf_counter()
+            try:
+                async with self._session.request(method, url, **kwargs) as response:
+                    text = await response.text()
+                    status = response.status
+                    content_type = response.headers.get("Content-Type", "")
+            except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+                if attempt >= attempts:
+                    raise
+                await self._retry_sleep(method, decoded, attempt, "connection error")
+                continue
             elapsed_ms = (time.perf_counter() - started) * 1000
-            self.last_status = response.status
-            self._emit_debug(method, decoded, response.status, elapsed_ms)
-            if response.status not in allowed:
-                raise error_from_response(response.status, text)
-            if not text:
-                return None
-            return self._decode_payload(text, response.headers.get("Content-Type", ""), response.status)
+            self.last_status = status
+            self._emit_debug(method, decoded, status, elapsed_ms)
+            if status in _RETRY_STATUSES and attempt < attempts:
+                await self._retry_sleep(method, decoded, attempt, f"HTTP {status}")
+                continue
+            return status, text, content_type
+        raise AssertionError("unreachable")
+
+    async def _retry_sleep(self, method: str, url: str, attempt: int, reason: str) -> None:
+        delay = self.retry_backoff * (2 ** (attempt - 1))
+        _LOG.warning(
+            "retry %d/%d %s %s after %s (sleep %.2fs)",
+            attempt,
+            self.retries,
+            method,
+            url,
+            reason,
+            delay,
+        )
+        if delay:
+            await asyncio.sleep(delay)
 
     def _decode_payload(self, text: str, content_type: str, status: int) -> Any:
         if self.format == "atom":
@@ -286,22 +334,14 @@ class Infobase:
             kwargs["ssl"] = self._ssl
         if timeout is not None:
             kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
-        assert self._session is not None
-        decoded = unquote(url)
-        self.last_url = decoded
-        started = time.perf_counter()
-        async with self._session.request("GET", url, **kwargs) as response:
-            text = await response.text()
-            elapsed_ms = (time.perf_counter() - started) * 1000
-            self.last_status = response.status
-            self._emit_debug("GET", decoded, response.status, elapsed_ms)
-            if response.status != 200:
-                raise error_from_response(response.status, text)
-            try:
-                self._apply_metadata(text)
-            except ElementTree.ParseError:
-                pass
-            return text
+        status, text, _ = await self._send("GET", url, kwargs)
+        if status != 200:
+            raise error_from_response(status, text)
+        try:
+            self._apply_metadata(text)
+        except ElementTree.ParseError:
+            pass
+        return text
 
     async def entity_sets(self, *, timeout: float | None = None) -> list[str]:
         await self._ensure_metadata(timeout=timeout)
@@ -313,7 +353,9 @@ class Infobase:
         assert self._entity_set_names is not None
         return name in self._entity_set_names
 
-    async def entity_type_for_set(self, name: str, *, timeout: float | None = None) -> EntityTypeInfo:
+    async def entity_type_for_set(
+        self, name: str, *, timeout: float | None = None
+    ) -> EntityTypeInfo:
         await self._ensure_metadata(timeout=timeout)
         assert self._metadata_model is not None
         info = self._metadata_model.entity_type_for_set(name)

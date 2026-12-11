@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from urllib.parse import quote
 
-from python_1c_odata.literals import guid
+from python_1c_odata.literals import guid, string_literal, typed_literal
+
+_FIELD_LIST = re.compile(
+    r"^\s*[^\W\d]\w*(?:/[^\W\d]\w*)*(?:\s*,\s*[^\W\d]\w*(?:/[^\W\d]\w*)*)*\s*$"
+)
+# Characters that would end the URL path (query / fragment) or start a percent-escape.
+_PATH_UNSAFE = {"%": "%25", "?": "%3F", "#": "%23"}
 
 _ODATA_QUERY_SAFE = "$,'()/:;_!=*"
 
@@ -75,12 +82,18 @@ def query_string(
 
 def _key_literal(value: str) -> str:
     text = str(value)
-    if text.startswith(("guid'", "datetime'")) or (text.startswith("'") and text.endswith("'")):
-        return text
+    typed = typed_literal(text)
+    if typed is not None:
+        return typed
+    if len(text) >= 2 and text.startswith("'") and text.endswith("'"):
+        inner = text[1:-1]
+        if "'" not in inner.replace("''", ""):
+            return _path_escape(text)
+        raise ValueError(f"malformed string key literal: {text!r}")
     try:
         return guid(text)
     except ValueError:
-        return "'" + text.replace("'", "''") + "'"
+        return _path_escape(string_literal(text))
 
 
 def slice_path(
@@ -127,9 +140,9 @@ def calculation_virtual_path(
     """Calculation register virtual table: ScheduledData, ActualActionPeriod, Recalculation, Base."""
     args = _named_args(
         Condition=_quoted_condition(condition),
-        MainRegisterDimensions=_quoted_condition(main_register_dimensions),
-        BaseRegisterDimensions=_quoted_condition(base_register_dimensions),
-        ViewPoints=_quoted_condition(view_points),
+        MainRegisterDimensions=_quoted_field_list(main_register_dimensions),
+        BaseRegisterDimensions=_quoted_field_list(base_register_dimensions),
+        ViewPoints=_quoted_field_list(view_points),
     )
     return f"{entity_path(root, entity)}/{function}({args})"
 
@@ -137,7 +150,62 @@ def calculation_virtual_path(
 def _quoted_condition(condition: str | None) -> str | None:
     if condition is None:
         return None
-    return f"'{condition}'"
+    return f"'{_path_escape(validate_condition(condition))}'"
+
+
+def _quoted_field_list(fields: str | None) -> str | None:
+    if fields is None:
+        return None
+    if not _FIELD_LIST.match(fields):
+        raise ValueError(f"invalid field list: {fields!r}")
+    return f"'{fields}'"
+
+
+def validate_condition(condition: str) -> str:
+    """Reject a virtual-table ``Condition`` that could break out of ``Condition='...'``.
+
+    1C expects the filter text inside the quotes as-is (``Condition='X eq guid'...''``),
+    so it cannot simply be escaped. Instead the text must be a well-formed expression:
+    every string literal closed (``''`` is an escaped quote), parentheses balanced,
+    and no ``,`` / ``=`` outside parentheses and literals (those would start another
+    named argument). Control characters are rejected.
+    """
+    if not isinstance(condition, str):
+        raise TypeError(f"condition must be str, got {type(condition).__name__}")
+    depth = 0
+    in_literal = False
+    i = 0
+    n = len(condition)
+    while i < n:
+        ch = condition[i]
+        if ord(ch) < 0x20 or ch == "\x7f":
+            raise ValueError(f"control character in condition: {condition!r}")
+        if in_literal:
+            if ch == "'":
+                if i + 1 < n and condition[i + 1] == "'":
+                    i += 2
+                    continue
+                in_literal = False
+        elif ch == "'":
+            in_literal = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"unbalanced ')' in condition: {condition!r}")
+        elif ch == "=" or (ch == "," and depth == 0):
+            raise ValueError(f"unexpected {ch!r} in condition: {condition!r}")
+        i += 1
+    if in_literal:
+        raise ValueError(f"unterminated string literal in condition: {condition!r}")
+    if depth != 0:
+        raise ValueError(f"unbalanced '(' in condition: {condition!r}")
+    return condition
+
+
+def _path_escape(text: str) -> str:
+    return "".join(_PATH_UNSAFE.get(ch, ch) for ch in text)
 
 
 def _named_args(**kwargs: str | None) -> str:

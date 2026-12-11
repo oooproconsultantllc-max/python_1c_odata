@@ -14,7 +14,13 @@ from python_1c_odata.constant import Constant
 from python_1c_odata.document import Document
 from python_1c_odata.document_journal import DocumentJournal
 from python_1c_odata.enumeration import Enumeration
-from python_1c_odata.errors import AccessDenied, ConcurrencyError, EntityNotFound, ODataError
+from python_1c_odata.errors import (
+    AccessDenied,
+    ConcurrencyError,
+    EntityNotFound,
+    ODataError,
+    Unauthorized,
+)
 from python_1c_odata.exchange_plan import ExchangePlan
 from python_1c_odata.filter import (
     F,
@@ -68,6 +74,7 @@ __all__ = [
     "PropertyInfo",
     "Query",
     "Task",
+    "Unauthorized",
     "all_",
     "any_",
     "base64_data",

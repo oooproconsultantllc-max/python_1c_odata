@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from uuid import UUID
 
-from python_1c_odata.literals import guid, odata_datetime
+from python_1c_odata.literals import guid, odata_datetime, string_literal, typed_literal
+
+_FIELD_PATH = re.compile(r"^[^\W\d]\w*(?:/[^\W\d]\w*)*$")
+_TYPE_NAME = re.compile(r"^[^\W\d]\w*(?:\.[^\W\d]\w*)*$")
 
 
 class Filter:
@@ -108,7 +112,18 @@ class F(Filter):
     """Field reference: ``F("Цена") > 1000``, ``F("Ref_Key") == guid("...")``."""
 
     def __init__(self, name: str) -> None:
-        super().__init__(name)
+        super().__init__(field_name(name))
+
+
+def field_name(name: str) -> str:
+    """Validate a property path (``Цена``, ``Контрагент/Description``).
+
+    Field names end up verbatim in ``$filter``; rejecting anything that is not an
+    identifier path keeps user/LLM-provided names from injecting OData syntax.
+    """
+    if not isinstance(name, str) or not _FIELD_PATH.match(name):
+        raise ValueError(f"invalid OData field name: {name!r}")
+    return name
 
 
 def startswith(field: str | Filter, value: object) -> Filter:
@@ -237,13 +252,16 @@ def _prefix_lambda_fields(text: str, var: str) -> str:
 
 
 def _field(value: str | Filter) -> str:
-    return value.text if isinstance(value, Filter) else value
+    return value.text if isinstance(value, Filter) else field_name(value)
 
 
 def _type_name(type_name: str) -> str:
-    if type_name.startswith("'") and type_name.endswith("'"):
-        return type_name
-    return "'" + type_name.replace("'", "''") + "'"
+    bare = type_name
+    if len(bare) >= 2 and bare.startswith("'") and bare.endswith("'"):
+        bare = bare[1:-1]
+    if not _TYPE_NAME.match(bare):
+        raise ValueError(f"invalid OData type name: {type_name!r}")
+    return f"'{bare}'"
 
 
 def _operand(value: object) -> str:
@@ -262,13 +280,16 @@ def _literal(value: object) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"unsupported filter literal: {value!r}")
         return str(value)
     if isinstance(value, UUID):
         return guid(str(value))
     if isinstance(value, (datetime, date)):
         return odata_datetime(value)
     if isinstance(value, str):
-        if value.startswith(("guid'", "datetime'")):
-            return value
-        return "'" + value.replace("'", "''") + "'"
+        typed = typed_literal(value)
+        if typed is not None:
+            return typed
+        return string_literal(value)
     raise TypeError(f"unsupported filter literal: {value!r}")
