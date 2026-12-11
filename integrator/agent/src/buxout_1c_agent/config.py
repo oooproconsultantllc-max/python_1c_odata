@@ -35,17 +35,51 @@ class EntityConfig:
 
 
 @dataclass(frozen=True)
+class CompanyConfig:
+    """One organisation inside an infobase. One 1C base may hold several companies."""
+
+    #: Company tax id (СТИР). Must match the site's company record.
+    stir: str
+    #: ``Catalog_Организации`` Ref_Key of this company inside the infobase.
+    org_ref_key: str | None = None
+
+
+ROLES = ("test", "work", "archive")
+
+
+@dataclass(frozen=True)
 class InfobaseConfig:
     alias: str
     server: str
     infobase: str
     username: str
     password_env: str
-    #: Company tax id (СТИР). Must match the site's company record.
-    stir: str
-    #: ``Catalog_Организации`` Ref_Key of this company inside the infobase.
-    org_ref_key: str | None = None
+    companies: tuple[CompanyConfig, ...]
     entities: tuple[EntityConfig, ...] = ()
+    #: ``test`` = restored copy for trials, ``work`` = the base accountants work in,
+    #: ``archive`` = a copy that is NOT updated automatically. Shown on the site as is.
+    role: str = "test"
+    #: Folder of a file infobase (with 1Cv8.1CD); lets the agent report how fresh the base is.
+    base_path: str | None = None
+
+    @property
+    def stir(self) -> str:
+        """The only company's СТИР (single-company bases)."""
+        return self.companies[0].stir
+
+    @property
+    def org_ref_key(self) -> str | None:
+        return self.companies[0].org_ref_key if len(self.companies) == 1 else None
+
+    def company_for_org(self, org_ref: str | None) -> CompanyConfig | None:
+        """Company that owns a row by its organisation reference, or None if foreign."""
+        if len(self.companies) == 1 and self.companies[0].org_ref_key is None:
+            return self.companies[0]
+        org = (org_ref or "").lower()
+        for company in self.companies:
+            if company.org_ref_key and company.org_ref_key.lower() == org:
+                return company
+        return None
 
     def password(self) -> str:
         value = os.environ.get(self.password_env)
@@ -98,9 +132,20 @@ def load_config(path: str | Path) -> AgentConfig:
         for key in ib:
             if key.lower() in _SECRET_KEYS:
                 raise ConfigError(f"{ib.get('alias')}: secret {key!r} in config; use password_env")
-        stir = str(ib["stir"])
-        if not (stir.isdigit() and len(stir) == 9):
-            raise ConfigError(f"{ib['alias']}: stir {stir!r} must be 9 digits")
+        raw_companies = ib.get("companies") or [
+            {"stir": ib.get("stir"), "org_ref_key": ib.get("org_ref_key")}
+        ]
+        companies = []
+        for c in raw_companies:
+            stir = str(c.get("stir"))
+            if not (stir.isdigit() and len(stir) == 9):
+                raise ConfigError(f"{ib['alias']}: stir {stir!r} must be 9 digits")
+            companies.append(CompanyConfig(stir=stir, org_ref_key=c.get("org_ref_key")))
+        if len(companies) > 1 and not all(c.org_ref_key for c in companies):
+            raise ConfigError(f"{ib['alias']}: several companies need org_ref_key each")
+        role = ib.get("role", "test")
+        if role not in ROLES:
+            raise ConfigError(f"{ib['alias']}: role {role!r} must be one of {ROLES}")
         infobases.append(
             InfobaseConfig(
                 alias=ib["alias"],
@@ -108,9 +153,10 @@ def load_config(path: str | Path) -> AgentConfig:
                 infobase=ib["infobase"],
                 username=ib["username"],
                 password_env=ib["password_env"],
-                stir=stir,
-                org_ref_key=ib.get("org_ref_key"),
+                companies=tuple(companies),
                 entities=_entities(ib.get("entities", []), ib["alias"]),
+                role=role,
+                base_path=ib.get("base_path"),
             )
         )
     aliases = [ib.alias for ib in infobases]

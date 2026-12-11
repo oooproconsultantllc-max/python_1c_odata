@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -39,8 +40,26 @@ async def probe(cfg: InfobaseConfig) -> dict[str, Any]:
         }
 
 
+def base_file_info(ib_cfg: InfobaseConfig) -> dict[str, Any]:
+    """Size and last write time of a file infobase (1Cv8.1CD), if its folder is configured."""
+    if not ib_cfg.base_path:
+        return {}
+    path = Path(ib_cfg.base_path) / "1Cv8.1CD"
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return {"base_file_error": f"{type(exc).__name__}: {path}"}
+    return {"base_file_mtime": st.st_mtime, "base_file_bytes": st.st_size}
+
+
 async def sync_infobase(cfg: AgentConfig, ib_cfg: InfobaseConfig, store: Store) -> dict[str, Any]:
-    status: dict[str, Any] = {"alias": ib_cfg.alias, "stir": ib_cfg.stir, "results": []}
+    status: dict[str, Any] = {
+        "alias": ib_cfg.alias,
+        "role": ib_cfg.role,
+        "companies": [c.stir for c in ib_cfg.companies],
+        "results": [],
+        **base_file_info(ib_cfg),
+    }
     try:
         async with open_infobase(ib_cfg) as ib:
             for entity in ib_cfg.entities:
@@ -60,6 +79,8 @@ async def sync_infobase(cfg: AgentConfig, ib_cfg: InfobaseConfig, store: Store) 
                     _LOG.exception("%s %s failed", ib_cfg.alias, entity.name)
                     status["results"].append({"entity": entity.name, "error": repr(exc)})
         status["odata"] = "ok"
+        dates = [r.get("latest_doc_date") for r in status["results"] if r.get("latest_doc_date")]
+        status["latest_doc_date"] = max(dates) if dates else None
     except Exception as exc:  # noqa: BLE001 - report the base as offline
         _LOG.warning("%s unreachable: %r", ib_cfg.alias, exc)
         status["odata"] = "error"
@@ -106,7 +127,18 @@ async def run_forever(cfg: AgentConfig) -> None:
                         "outbox_pending": store.pending_count(),
                         "last_sync_at": last_sync,
                         "infobases": [
-                            {k: ib.get(k) for k in ("alias", "stir", "odata", "error")}
+                            {
+                                k: ib.get(k)
+                                for k in (
+                                    "alias",
+                                    "role",
+                                    "companies",
+                                    "odata",
+                                    "error",
+                                    "latest_doc_date",
+                                    "base_file_mtime",
+                                )
+                            }
                             for ib in last_report.get("infobases", [])
                         ],
                     }

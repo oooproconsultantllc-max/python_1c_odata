@@ -10,16 +10,30 @@
   "infobases": [
     {
       "alias": "khania-test",
+      "role": "test",
       "server": "http://127.0.0.1",
       "infobase": "khania_copy",
+      "base_path": "D:/1C_test/Khania_copy",
       "username": "odata_read",
       "password_env": "ONEC_KHANIA_PASSWORD",
-      "stir": "309601954",
-      "org_ref_key": null,
+      "companies": [
+        {
+          "stir": "309601954",
+          "org_ref_key": null
+        }
+      ],
       "entities": [
-        {"name": "Document_ПоступлениеНаРасчетныйСчет", "org_field": "Организация_Key"},
-        {"name": "Document_СписаниеСРасчетногоСчета", "org_field": "Организация_Key"},
-        {"name": "Catalog_Контрагенты"}
+        {
+          "name": "Document_ПоступлениеНаРасчетныйСчет",
+          "org_field": "Организация_Key"
+        },
+        {
+          "name": "Document_СписаниеСРасчетногоСчета",
+          "org_field": "Организация_Key"
+        },
+        {
+          "name": "Catalog_Контрагенты"
+        }
       ]
     }
   ]

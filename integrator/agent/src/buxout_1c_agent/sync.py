@@ -17,7 +17,7 @@ from typing import Any
 from python_1c_odata import Infobase
 from python_1c_odata.entity import EntitySet
 
-from buxout_1c_agent.config import EntityConfig, InfobaseConfig
+from buxout_1c_agent.config import CompanyConfig, EntityConfig, InfobaseConfig
 from buxout_1c_agent.store import SnapshotRow, Store
 
 _LOG = logging.getLogger(__name__)
@@ -37,6 +37,8 @@ class SyncResult:
     deleted: int = 0
     foreign_org: int = 0
     queued: int = 0
+    #: Newest ``Date`` among this entity's documents: how far the base itself is filled in.
+    latest_doc_date: str | None = None
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -122,25 +124,33 @@ class EntitySync:
     def _scan_fields(self) -> list[str]:
         fields = ["Ref_Key", "DataVersion", "DeletionMark"]
         if self.entity.is_document:
-            fields.append("Posted")
+            fields += ["Posted", "Date"]
         if self.entity.org_field:
             fields.append(self.entity.org_field)
         return fields
 
-    def _foreign(self, row: dict[str, Any]) -> bool:
+    def _company(self, row: dict[str, Any]) -> CompanyConfig | None:
         field_name = self.entity.org_field
-        if not field_name or not self.cfg.org_ref_key:
-            return False
-        return str(row.get(field_name, "")).lower() != self.cfg.org_ref_key.lower()
+        if not field_name:
+            # Entity without organisation (e.g. a catalog): belongs to the base, not one company.
+            return None if len(self.cfg.companies) > 1 else self.cfg.companies[0]
+        return self.cfg.company_for_org(row.get(field_name))
 
     def _message(
-        self, ref: str, types: list[str], snap: SnapshotRow | None, obj: dict[str, Any] | None
+        self,
+        ref: str,
+        types: list[str],
+        snap: SnapshotRow | None,
+        obj: dict[str, Any] | None,
+        company: CompanyConfig | None,
     ) -> tuple[str, str, dict[str, Any]]:
         payload = {
             "agent_id": self.agent_id,
             "infobase": self.cfg.alias,
-            "stir": self.cfg.stir,
-            "org_ref_key": self.cfg.org_ref_key,
+            "infobase_role": self.cfg.role,
+            # None = shared by every company of a multi-company base (e.g. counterparties)
+            "stir": None if company is None else company.stir,
+            "org_ref_key": None if company is None else company.org_ref_key,
             "entity": self.entity.name,
             "ref_key": ref,
             "changes": types,
@@ -187,10 +197,18 @@ class EntitySync:
         async for row in self.es.iterate(page_size=self.page_size, select=select):
             ref = str(row["Ref_Key"])
             result.rows_seen += 1
-            if self._foreign(row):
+            company = self._company(row)
+            if self.entity.org_field and company is None:
                 result.foreign_org += 1
                 continue
             seen.add(ref)
+            doc_date = row.get("Date")
+            if (
+                self.entity.is_document
+                and doc_date
+                and (result.latest_doc_date is None or str(doc_date) > result.latest_doc_date)
+            ):
+                result.latest_doc_date = str(doc_date)
             snap = _snap(row)
             old = before.get(ref)
             types = change_types(old, snap)
@@ -203,7 +221,7 @@ class EntitySync:
             obj: dict[str, Any] | None = None
             if needs_body:
                 obj = row if initial else await self.es.get(ref)
-            messages.append(self._message(ref, types, snap, obj))
+            messages.append(self._message(ref, types, snap, obj, company))
             upserts.append((ref, snap))
             if len(messages) >= self.batch_size:
                 flush()
@@ -212,7 +230,7 @@ class EntitySync:
         # The scan finished without an exception, so anything not seen is gone from 1C.
         gone = [ref for ref in before if ref not in seen]
         if gone:
-            msgs = [self._message(ref, ["deleted"], None, None) for ref in gone]
+            msgs = [self._message(ref, ["deleted"], None, None, None) for ref in gone]
             result.deleted += len(gone)
             result.queued += self.store.commit_changes(
                 self.cfg.alias, self.entity.name, [], gone, msgs
