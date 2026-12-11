@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from typing import Any
-
 from python_1c_odata.entity import EntitySet
 from python_1c_odata.filter import Filter
+from python_1c_odata.page import Page, as_page
 from python_1c_odata.url import calculation_virtual_path
 
 
 class CalculationRegister(EntitySet):
     kind = "CalculationRegister"
+    default_orderby = None
 
     async def schedule_data(
         self,
@@ -16,7 +16,7 @@ class CalculationRegister(EntitySet):
         *,
         select: str | None = None,
         timeout: float | None = None,
-    ) -> Any:
+    ) -> Page:
         return await self._virtual(
             "ScheduledData",
             condition=condition,
@@ -30,7 +30,7 @@ class CalculationRegister(EntitySet):
         *,
         select: str | None = None,
         timeout: float | None = None,
-    ) -> Any:
+    ) -> Page:
         return await self._virtual(
             "ActualActionPeriod",
             condition=condition,
@@ -44,7 +44,7 @@ class CalculationRegister(EntitySet):
         *,
         select: str | None = None,
         timeout: float | None = None,
-    ) -> Any:
+    ) -> Page:
         return await self._virtual(
             "Recalculation",
             condition=condition,
@@ -61,7 +61,7 @@ class CalculationRegister(EntitySet):
         view_points: str | None = None,
         select: str | None = None,
         timeout: float | None = None,
-    ) -> Any:
+    ) -> Page:
         return await self._virtual(
             "Base",
             condition=condition,
@@ -82,7 +82,7 @@ class CalculationRegister(EntitySet):
         main_register_dimensions: str | None = None,
         base_register_dimensions: str | None = None,
         view_points: str | None = None,
-    ) -> Any:
+    ) -> Page:
         path = calculation_virtual_path(
             self.infobase.root,
             self.entity,
@@ -93,4 +93,4 @@ class CalculationRegister(EntitySet):
             view_points=view_points,
         )
         url = path + self.infobase.odata_query_string(select=select)
-        return await self.infobase.request("GET", url, timeout=timeout)
+        return as_page(await self.infobase.request("GET", url, timeout=timeout))

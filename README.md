@@ -35,7 +35,7 @@ from python_1c_odata import (
 )
 
 async def main() -> None:
-    async with Infobase("http://1c.example", "ut", "user", "password") as ib:
+    async with Infobase("https://1c.example", "ut", "user", "password") as ib:
         goods = Catalog(ib, "Товары")
         page = await goods.query(
             top=10,
@@ -86,10 +86,10 @@ Default is JSON (`$format=json`). That is 1C:Enterprise 8.3.6 and newer.
 `format="auto"` still *requests* JSON. If the server answers Atom (Content-Type or a `<feed>` / `<entry>` / `<m:error>` body), the client parses it. Use this when you do not know whether the publication is 8.3.5.
 
 ```python
-async with Infobase("http://1c.example", "ut", "user", "password", format="atom") as ib:
+async with Infobase("https://1c.example", "ut", "user", "password", format="atom") as ib:
     page = await Catalog(ib, "Товары").query(top=10)
 
-async with Infobase("http://1c.example", "ut", "user", "password", format="auto") as ib:
+async with Infobase("https://1c.example", "ut", "user", "password", format="auto") as ib:
     page = await Catalog(ib, "Товары").query(top=10)
 ```
 
@@ -176,7 +176,7 @@ await goods.replace(
 Header `1C_OData-DataLoadMode: true` emulates `ОбменДанными.Загрузка`. Sent only on POST/PATCH/PUT/DELETE.
 
 ```python
-ib = Infobase("http://1c.example", "ut", "user", "password", data_load_mode=True)
+ib = Infobase("https://1c.example", "ut", "user", "password", data_load_mode=True)
 await Catalog(ib, "Товары").create({"Description": "X"}, data_load_mode=True)  # this request only
 ```
 
@@ -189,12 +189,34 @@ info.keys          # ("Ref_Key",)
 info.properties    # name / type / nullable
 ```
 
-HTTP 4xx/5xx raise `ODataError`. 404 → `EntityNotFound`, 403 → `AccessDenied`, 412 → `ConcurrencyError`. `ODataError.internal_code` is filled from `odata.error.code` / `error.code` / Atom `<m:code>` when 1C sends it.
+HTTP 4xx/5xx raise `ODataError`. 401 → `Unauthorized`, 404 → `EntityNotFound`, 403 → `AccessDenied`, 412 → `ConcurrencyError`. Any error body (JSON object, JSON list, plain text, HTML, Atom) becomes an `ODataError`; the raw text is in `.body`. `ODataError.internal_code` is filled from `odata.error.code` / `error.code` / Atom `<m:code>` when 1C sends it.
+
+## Retries
+
+Off by default. `retries=N` retries **GET / PUT / DELETE** on connection errors, timeouts and HTTP 429 / 502 / 503 / 504 with exponential backoff (`retry_backoff * 2**attempt`, default 0.5 s). POST and PATCH are never retried: 1C may already have applied them.
+
+```python
+ib = Infobase("https://1c.example", "ut", "user", "password", retries=3, retry_backoff=0.5)
+```
+
+## Untrusted input (LLM / user values)
+
+Values passed to the filter DSL are always escaped, so it is safe to build filters from user or LLM text:
+
+- plain strings become `'...'` with quotes doubled (`O'Brien` → `'O''Brien'`);
+- strings that look like `guid'...'` / `datetime'...'` are validated and raise `ValueError` if malformed (`"guid'x') or (1 eq 1"` is rejected);
+- field names in `F(...)`, `startswith(...)` etc. must be identifier paths (`Цена`, `Контрагент/Description`);
+- the register `Condition` (string or `Filter`) must be a well-formed expression: closed literals, balanced parentheses, no `,` / `=` at the top level; `?`, `#`, `%` are percent-encoded;
+- `period` strings must be ISO dates (`2024-03-20` or `2024-03-20T00:00:00`).
+
+Raw strings passed as `odata_filter="..."` are sent as written: build them with the DSL when any part comes from outside.
+
+Always use `https://`: the login and password go in a Basic auth header on every request.
 
 ## Debug
 
 ```python
-ib = Infobase("http://1c.example", "ut", "user", "password", debug=True)
+ib = Infobase("https://1c.example", "ut", "user", "password", debug=True)
 # or debug=print / any callable(str)
 await Catalog(ib, "Товары").query(top=1)
 print(ib.last_url, ib.last_status)
@@ -253,6 +275,10 @@ await CalculationRegister(ib, "Начисления").base(
 
 GUID in a filter: `guid("41aa-...")` → `guid'41aa-...'`.
 Documents accept both `Date`/`Posted` and `Дата`/`Проведен`.
+
+Register virtual tables (`slice_last`, `balance`, `turnovers`, ...) return a `Page`, like `query()`: `page.value`, and `page["value"]` still works.
+
+`iterate()` sends `$orderby=Ref_Key` when you give no `orderby`, so `$skip` pages do not overlap. Registers, journals, enumerations and constants have no default. `orderby=""` sends none.
 
 ## What is still missing
 

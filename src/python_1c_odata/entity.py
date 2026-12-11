@@ -8,13 +8,17 @@ from typing import Any
 from python_1c_odata.client import Infobase
 from python_1c_odata.errors import ODataError
 from python_1c_odata.filter import Filter, as_filter_text
-from python_1c_odata.page import Page
+from python_1c_odata.page import Page, as_page
 from python_1c_odata.presentation import SelectFields
 from python_1c_odata.query import Query
 
 
 class EntitySet:
     kind: str = ""
+    #: ``$orderby`` that ``iterate()`` sends when the caller gives none. Without a stable
+    #: order 1C may return overlapping / missing rows between ``$skip`` pages.
+    #: ``None`` for sets that have no ``Ref_Key`` (registers, journals, enumerations, constants).
+    default_orderby: str | None = "Ref_Key"
 
     def __init__(self, infobase: Infobase, name: str) -> None:
         self.infobase = infobase
@@ -92,9 +96,7 @@ class EntitySet:
             presentations=presentations,
             timeout=timeout,
         )
-        if not isinstance(payload, dict):
-            payload = {"value": [] if payload is None else payload}
-        return Page(payload)
+        return as_page(payload)
 
     async def iterate(
         self,
@@ -110,6 +112,13 @@ class EntitySet:
         presentations: bool = False,
         timeout: float | None = None,
     ) -> AsyncIterator[Any]:
+        """Page through the set with ``$top`` / ``$skip``.
+
+        Sends ``$orderby=Ref_Key`` (``default_orderby``) unless ``orderby`` is given, so pages
+        do not overlap. Pass ``orderby=""`` to send no ``$orderby`` at all.
+        """
+        if orderby is None:
+            orderby = self.default_orderby
         offset = skip
         while True:
             page = await self.query(
@@ -118,7 +127,7 @@ class EntitySet:
                 select=select,
                 odata_filter=odata_filter,
                 expand=expand,
-                orderby=orderby,
+                orderby=orderby or None,
                 extra=extra,
                 allowed_only=allowed_only,
                 presentations=presentations,
@@ -234,6 +243,8 @@ class EntitySet:
 
 class ReadOnlyEntitySet(EntitySet):
     """Journals and enumerations: query / get / iterate / count only."""
+
+    default_orderby = None
 
     def _read_only_error(self) -> TypeError:
         return TypeError(f"{type(self).__name__} is read-only over OData")
