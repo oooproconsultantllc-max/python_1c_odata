@@ -1,0 +1,26 @@
+{
+  "agent_id": "central-pc-1",
+  "site_url": "https://buxout.example/",
+  "token_env": "BUXOUT_AGENT_TOKEN",
+  "state_path": "C:/ProgramData/buxout-1c-agent/state.sqlite3",
+  "page_size": 500,
+  "batch_size": 200,
+  "heartbeat_seconds": 60,
+  "sync_interval_seconds": 900,
+  "infobases": [
+    {
+      "alias": "khania-test",
+      "server": "http://127.0.0.1",
+      "infobase": "khania_copy",
+      "username": "odata_read",
+      "password_env": "ONEC_KHANIA_PASSWORD",
+      "stir": "309601954",
+      "org_ref_key": null,
+      "entities": [
+        {"name": "Document_ПоступлениеНаРасчетныйСчет", "org_field": "Организация_Key"},
+        {"name": "Document_СписаниеСРасчетногоСчета", "org_field": "Организация_Key"},
+        {"name": "Catalog_Контрагенты"}
+      ]
+    }
+  ]
+}
