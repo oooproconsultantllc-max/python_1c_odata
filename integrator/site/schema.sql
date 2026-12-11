@@ -11,20 +11,30 @@ CREATE TABLE onec_agent (
     last_seen_at    TIMESTAMPTZ
 );
 
-CREATE TABLE onec_infobase (
+CREATE TABLE onec_infobase (                   -- one 1C base; may hold several companies
     id                  BIGSERIAL PRIMARY KEY,
-    company_id          BIGINT NOT NULL,        -- FK to the site's existing companies table
     agent_id            TEXT NOT NULL REFERENCES onec_agent (id),
     ib_alias            TEXT NOT NULL,
-    stir                CHAR(9) NOT NULL CHECK (stir ~ '^[0-9]{9}$'),
-    org_ref_key         UUID,
+    role                TEXT NOT NULL DEFAULT 'test' CHECK (role IN ('test','work','archive')),
     config_name         TEXT,
     config_version      TEXT,
     platform_version    TEXT,
     odata_status        TEXT NOT NULL DEFAULT 'unknown',
+    base_file_mtime     TIMESTAMPTZ,            -- 1Cv8.1CD mtime: "last opened", not "last document"
+    latest_doc_date     TIMESTAMP,              -- newest document date seen by the agent
     last_sync_ok_at     TIMESTAMPTZ,
+    last_full_scan_at   TIMESTAMPTZ,            -- deletions are trusted only after a full scan
     last_1c_change_at   TIMESTAMPTZ,
     UNIQUE (agent_id, ib_alias)
+);
+
+CREATE TABLE onec_infobase_company (            -- several companies can share one base
+    infobase_id     BIGINT NOT NULL REFERENCES onec_infobase (id),
+    company_id      BIGINT NOT NULL,            -- FK to the site's existing companies table
+    stir            CHAR(9) NOT NULL CHECK (stir ~ '^[0-9]{9}$'),
+    org_ref_key     UUID,                       -- Catalog_Организации key; NULL only if the base has one company
+    PRIMARY KEY (infobase_id, company_id),
+    UNIQUE (infobase_id, org_ref_key)
 );
 
 CREATE TABLE onec_user_access (
@@ -39,6 +49,7 @@ CREATE TABLE onec_user_access (
 CREATE TABLE onec_sync_job (
     id              BIGSERIAL PRIMARY KEY,
     infobase_id     BIGINT NOT NULL REFERENCES onec_infobase (id),
+    company_id      BIGINT,                     -- NULL = whole base (admin only)
     mode            TEXT NOT NULL CHECK (mode IN ('initial','delta','manual','scheduled','period')),
     entity          TEXT,
     period_from     DATE,
@@ -182,17 +193,75 @@ CREATE TABLE onec_cost_entry (
     note            TEXT
 );
 
--- Row level security: a user sees only companies assigned in onec_user_access.
--- The application sets: SET LOCAL app.user_id = '<id>';
-ALTER TABLE onec_object ENABLE ROW LEVEL SECURITY;
-CREATE POLICY onec_object_by_company ON onec_object
-    USING (company_id IN (SELECT company_id FROM onec_user_access
-                          WHERE user_id = current_setting('app.user_id')::BIGINT));
-ALTER TABLE onec_report_snapshot ENABLE ROW LEVEL SECURITY;
-CREATE POLICY onec_report_by_company ON onec_report_snapshot
-    USING (company_id IN (SELECT company_id FROM onec_user_access
-                          WHERE user_id = current_setting('app.user_id')::BIGINT));
-ALTER TABLE onec_object_change ENABLE ROW LEVEL SECURITY;
-CREATE POLICY onec_change_by_company ON onec_object_change
-    USING (company_id IN (SELECT company_id FROM onec_user_access
-                          WHERE user_id = current_setting('app.user_id')::BIGINT));
+-- Row level security on EVERY table that holds company data.
+-- The site connects as role onec_app and runs, per request: SET LOCAL app.user_id = '<id>';
+-- The agent gateway connects as onec_gateway (writes agent data, never serves users).
+-- Rows with company_id NULL (shared costs, whole-base jobs) are visible to admins only.
+DO $$ BEGIN
+    CREATE ROLE onec_app NOLOGIN;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+    CREATE ROLE onec_gateway NOLOGIN;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE onec_admin (user_id BIGINT PRIMARY KEY);
+
+CREATE FUNCTION onec_current_user() RETURNS BIGINT LANGUAGE sql STABLE AS
+$$ SELECT NULLIF(current_setting('app.user_id', true), '')::BIGINT $$;
+
+-- SECURITY DEFINER so the policy can read onec_user_access without recursion; empty when no user is set.
+CREATE FUNCTION onec_my_companies() RETURNS SETOF BIGINT LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public AS
+$$ SELECT company_id FROM public.onec_user_access WHERE user_id = public.onec_current_user() $$;
+
+CREATE FUNCTION onec_is_admin() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public AS
+$$ SELECT EXISTS (SELECT 1 FROM public.onec_admin WHERE user_id = public.onec_current_user()) $$;
+
+DO $$
+DECLARE t TEXT;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['onec_object','onec_object_change','onec_report_snapshot','onec_audit_log',
+                             'onec_ai_request','onec_ai_budget','onec_cost_entry','onec_sync_job',
+                             'onec_infobase_company']
+    LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+        EXECUTE format('CREATE POLICY %I ON %I FOR SELECT TO onec_app USING '
+                       '(company_id IN (SELECT onec_my_companies()) OR onec_is_admin())',
+                       t || '_read', t);
+        EXECUTE format('CREATE POLICY %I ON %I TO onec_gateway USING (true) WITH CHECK (true)',
+                       t || '_gateway', t);
+    END LOOP;
+END $$;
+
+-- A base is visible when the user has access to at least one of its companies.
+ALTER TABLE onec_infobase ENABLE ROW LEVEL SECURITY;
+ALTER TABLE onec_infobase FORCE ROW LEVEL SECURITY;
+CREATE POLICY onec_infobase_read ON onec_infobase FOR SELECT TO onec_app
+    USING (onec_is_admin() OR id IN (SELECT infobase_id FROM onec_infobase_company
+                                     WHERE company_id IN (SELECT onec_my_companies())));
+CREATE POLICY onec_infobase_gateway ON onec_infobase TO onec_gateway USING (true) WITH CHECK (true);
+
+-- Raw agent messages are never readable by site users.
+ALTER TABLE onec_inbox ENABLE ROW LEVEL SECURITY;
+ALTER TABLE onec_inbox FORCE ROW LEVEL SECURITY;
+CREATE POLICY onec_inbox_gateway ON onec_inbox TO onec_gateway USING (true) WITH CHECK (true);
+
+-- A user sees only their own access rows (admins see all).
+ALTER TABLE onec_user_access ENABLE ROW LEVEL SECURITY;
+CREATE POLICY onec_user_access_read ON onec_user_access FOR SELECT TO onec_app
+    USING (user_id = onec_current_user() OR onec_is_admin());
+
+-- Site users write audit entries (append-only trigger still applies) and AI request rows
+-- only for their own companies.
+CREATE POLICY onec_audit_log_write ON onec_audit_log FOR INSERT TO onec_app
+    WITH CHECK (company_id IN (SELECT onec_my_companies()));
+CREATE POLICY onec_ai_request_write ON onec_ai_request FOR INSERT TO onec_app
+    WITH CHECK (company_id IN (SELECT onec_my_companies()) AND user_id = onec_current_user());
+
+GRANT USAGE ON SCHEMA public TO onec_app, onec_gateway;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO onec_app;
+GRANT INSERT ON onec_audit_log, onec_ai_request TO onec_app;
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO onec_gateway;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO onec_app, onec_gateway;
